@@ -1,0 +1,32 @@
+{
+  "signoz/signoz": {
+    "source_tag": "latest",
+    "image": "signoz/signoz@sha256:27ed50b3a022f72646675082c65b3011a00df28568488faada71a664651e5387",
+    "retrieved_on": "2026-11-27",
+    "source": "https://hub.docker.com/v2/repositories/signoz/signoz/tags/latest"
+  },
+  "signoz/signoz-otel-collector": {
+    "source_tag": "latest",
+    "image": "signoz/signoz-otel-collector@sha256:0d1fbafa9ee8aecc9fead3d577362d04a771158f3622d0e3fcde792017f5faae",
+    "retrieved_on": "2026-11-27",
+    "source": "https://hub.docker.com/v2/repositories/signoz/signoz-otel-collector/tags/latest"
+  },
+  "clickhouse/clickhouse-server": {
+    "source_tag": "25.12.5",
+    "image": "clickhouse/clickhouse-server@sha256:cacf32d6884291dc2ff5e0156a97f46fc53ff7c929a7906d114e268a929dfd3a",
+    "retrieved_on": "2026-11-27",
+    "source": "https://hub.docker.com/v2/repositories/clickhouse/clickhouse-server/tags/25.12.5"
+  },
+  "clickhouse/clickhouse-keeper": {
+    "source_tag": "25.12.5",
+    "image": "clickhouse/clickhouse-keeper@sha256:525b8b0f93ccb371131c46f22a066ea43d33d74aba314203e8044609945d8524",
+    "retrieved_on": "2026-11-27",
+    "source": "https://hub.docker.com/v2/repositories/clickhouse/clickhouse-keeper/tags/25.12.5"
+  },
+  "postgres": {
+    "source_tag": "16",
+    "image": "postgres@sha256:ce81150802644ddfac1db4da9e63be6f2a3818aa6ee98a7a28838aeea65dc37a",
+    "retrieved_on": "2026-11-27",
+    "source": "https://hub.docker.com/v2/repositories/library/postgres/tags/16"
+  }
+}

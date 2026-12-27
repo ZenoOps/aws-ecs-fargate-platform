@@ -1,0 +1,259 @@
+name: Platform infrastructure (Terraform)
+
+on:
+  workflow_dispatch:
+    inputs:
+      deployment_stage:
+        description: Run bootstrap first; run final after bootstrap and the secrets are in place
+        type: choice
+        default: bootstrap
+        required: true
+        options:
+          - bootstrap
+          - final
+      terraform_action:
+        description: plan first and review it; then apply on the same commit to apply that plan
+        type: choice
+        default: plan
+        required: true
+        options:
+          - plan
+          - apply
+
+run-name: Platform Terraform ${{ inputs.terraform_action }} ${{ inputs.deployment_stage }} from ${{ github.ref_name }}
+
+permissions:
+  contents: read
+  id-token: write
+  actions: read
+
+concurrency:
+  group: platform-test-stack
+  cancel-in-progress: false
+
+env:
+  AWS_REGION: eu-west-1
+  AWS_DEFAULT_REGION: eu-west-1
+  TF_IN_AUTOMATION: "true"
+  TF_INPUT: "false"
+  DEPLOYMENT_STAGE: ${{ inputs.deployment_stage }}
+  TF_ROOT: ${{ inputs.deployment_stage == 'bootstrap' && 'infra/bootstrap' || 'infra' }}
+  TF_STATE_KEY: terraform-state/ecs-platform/test/${{ inputs.deployment_stage }}.tfstate
+  PLAN_FILE: ${{ inputs.deployment_stage }}.tfplan
+  PLAN_ARTIFACT: platform-${{ inputs.deployment_stage }}-tfplan-${{ github.sha }}
+
+jobs:
+  terraform:
+    name: Terraform ${{ inputs.deployment_stage }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    environment:
+      name: platform-test
+    defaults:
+      run:
+        shell: bash
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"
+
+      - name: Install dependencies
+        run: python3 -m pip install --disable-pip-version-check PyYAML==6.0.3 python-hcl2==7.3.1
+
+      - name: Prepare stack inputs
+        env:
+          AWS_ACCOUNT_ID: ${{ secrets.AWS_ACCOUNT_ID }}
+          AWS_ROLE_ARN: ${{ secrets.AWS_ROLE_ARN }}
+          TF_STATE_BUCKET: ${{ secrets.TF_STATE_BUCKET }}
+          TF_PLAN_PASSPHRASE: ${{ secrets.TF_PLAN_PASSPHRASE }}
+        run: |
+          set -euo pipefail
+          for required_secret in AWS_ACCOUNT_ID AWS_ROLE_ARN TF_STATE_BUCKET TF_PLAN_PASSPHRASE; do
+            if [ -z "${!required_secret:-}" ]; then
+              echo "::error::GitHub Environment platform-test requires ${required_secret}."
+              exit 1
+            fi
+          done
+          python3 infra/scripts/check_stack_inputs.py "$DEPLOYMENT_STAGE"
+
+      - name: Set up Terraform
+        uses: hashicorp/setup-terraform@v4
+        with:
+          terraform_version: 1.17.2
+          terraform_wrapper: false
+
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v6
+        with:
+          role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
+          role-session-name: platform-ecs-${{ github.run_id }}
+          role-duration-seconds: 7200
+          audience: sts.amazonaws.com
+          aws-region: ${{ env.AWS_REGION }}
+          allowed-account-ids: ${{ secrets.AWS_ACCOUNT_ID }}
+          mask-aws-account-id: true
+
+      - name: Initialize selected stage state
+        env:
+          TF_STATE_BUCKET: ${{ secrets.TF_STATE_BUCKET }}
+        run: |
+          mkdir -p "${RUNNER_TEMP}/terraform-plugin-cache"
+          export TF_PLUGIN_CACHE_DIR="${RUNNER_TEMP}/terraform-plugin-cache"
+          printf 'TF_PLUGIN_CACHE_DIR=%s\n' "$TF_PLUGIN_CACHE_DIR" >> "$GITHUB_ENV"
+          terraform -chdir="${TF_ROOT}" init -input=false -reconfigure -lockfile=readonly \
+            -backend-config="bucket=${TF_STATE_BUCKET}" \
+            -backend-config="key=${TF_STATE_KEY}" \
+            -backend-config="region=${AWS_REGION}" \
+            -backend-config="encrypt=true" \
+            -backend-config="use_lockfile=true"
+
+      - name: Initialize bootstrap state for final-stage reads
+        if: inputs.deployment_stage == 'final'
+        env:
+          TF_STATE_BUCKET: ${{ secrets.TF_STATE_BUCKET }}
+        run: |
+          terraform -chdir=infra/bootstrap init -input=false -reconfigure -lockfile=readonly \
+            -backend-config="bucket=${TF_STATE_BUCKET}" \
+            -backend-config="key=terraform-state/ecs-platform/test/bootstrap.tfstate" \
+            -backend-config="region=${AWS_REGION}" \
+            -backend-config="encrypt=true" \
+            -backend-config="use_lockfile=true"
+
+      - name: Validate infrastructure
+        run: |
+          terraform -chdir=infra fmt -check -recursive
+          terraform -chdir="${TF_ROOT}" validate -no-color
+
+      - name: Plan infrastructure
+        id: plan
+        if: inputs.terraform_action == 'plan'
+        env:
+          TF_STATE_BUCKET: ${{ secrets.TF_STATE_BUCKET }}
+        run: |
+          stage_args=(-var-file=terraform.tfvars)
+          if [ "$DEPLOYMENT_STAGE" = final ]; then
+            stage_args+=(-var="bootstrap_state_bucket=${TF_STATE_BUCKET}" -var="environment=test")
+          fi
+          status=0
+          terraform -chdir="${TF_ROOT}" plan -input=false -no-color -lock-timeout=5m -detailed-exitcode \
+            "${stage_args[@]}" -out="${PLAN_FILE}" || status=$?
+          case "$status" in
+            0) echo "has_changes=false" >> "$GITHUB_OUTPUT" ;;
+            2) echo "has_changes=true" >> "$GITHUB_OUTPUT" ;;
+            *) exit "$status" ;;
+          esac
+
+      - name: Encrypt plan
+        if: steps.plan.outputs.has_changes == 'true'
+        env:
+          TF_PLAN_PASSPHRASE: ${{ secrets.TF_PLAN_PASSPHRASE }}
+        run: |
+          mkdir -p "${RUNNER_TEMP}/plan-artifact"
+          bundle=("${PLAN_FILE}")
+          if [ -d "${TF_ROOT}/.artifacts" ]; then bundle+=(.artifacts); fi
+          tar -C "${TF_ROOT}" -cf "${RUNNER_TEMP}/plan-bundle.tar" "${bundle[@]}"
+          openssl enc -aes-256-cbc -pbkdf2 -iter 600000 -salt -pass env:TF_PLAN_PASSPHRASE \
+            -in "${RUNNER_TEMP}/plan-bundle.tar" -out "${RUNNER_TEMP}/plan-artifact/${PLAN_FILE}.enc"
+          rm -f -- "${RUNNER_TEMP}/plan-bundle.tar"
+
+      - name: Save encrypted plan
+        if: steps.plan.outputs.has_changes == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ env.PLAN_ARTIFACT }}
+          path: ${{ runner.temp }}/plan-artifact/${{ env.PLAN_FILE }}.enc
+          retention-days: 1
+          if-no-files-found: error
+
+      - name: Write plan summary
+        if: inputs.terraform_action == 'plan'
+        env:
+          HAS_CHANGES: ${{ steps.plan.outputs.has_changes }}
+        run: |
+          {
+            printf '### Platform %s plan for commit %s\n' "$DEPLOYMENT_STAGE" "$GITHUB_SHA"
+            if [ "$HAS_CHANGES" != true ]; then
+              echo 'No changes. Nothing to apply.'
+            else
+              echo 'Review the full plan in the **Plan infrastructure** step log; the resource list is below. If it is right, run this workflow again on the same branch and commit with the same `deployment_stage` and `terraform_action` **apply** within 24 hours.'
+              echo
+              echo '```text'
+              terraform -chdir="${TF_ROOT}" show -no-color "${PLAN_FILE}" | grep -E '^  # |^Plan: |^Changes to Outputs' || true
+              echo '```'
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Find the reviewed plan
+        id: reviewed
+        if: inputs.terraform_action == 'apply'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh api "repos/${GITHUB_REPOSITORY}/actions/artifacts?name=${PLAN_ARTIFACT}&per_page=100" > "${RUNNER_TEMP}/plan-artifacts.json"
+          run_id=$(jq -r --arg sha "$GITHUB_SHA" '[.artifacts[] | select(.expired == false and .workflow_run.head_sha == $sha)]
+            | sort_by(.created_at) | last | .workflow_run.id // empty' "${RUNNER_TEMP}/plan-artifacts.json")
+          if [ -z "$run_id" ]; then
+            echo "::error::No saved ${DEPLOYMENT_STAGE} plan for commit ${GITHUB_SHA}. Run this workflow with terraform_action=plan on this commit, review it, then apply within 24 hours."
+            exit 1
+          fi
+          workflow=$(gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${run_id}" | jq -r .path)
+          if [ "$workflow" != ".github/workflows/terraform.yml" ]; then
+            echo "::error::The saved plan was not made by the Platform Terraform workflow."
+            exit 1
+          fi
+          echo "run_id=${run_id}" >> "$GITHUB_OUTPUT"
+          printf 'Applying the plan from run %s/%s/actions/runs/%s\n' "$GITHUB_SERVER_URL" "$GITHUB_REPOSITORY" "$run_id"
+
+      - name: Download reviewed plan
+        if: inputs.terraform_action == 'apply'
+        uses: actions/download-artifact@v4
+        with:
+          name: ${{ env.PLAN_ARTIFACT }}
+          run-id: ${{ steps.reviewed.outputs.run_id }}
+          github-token: ${{ github.token }}
+          path: ${{ runner.temp }}/reviewed-plan
+
+      - name: Apply reviewed plan
+        if: inputs.terraform_action == 'apply'
+        env:
+          TF_PLAN_PASSPHRASE: ${{ secrets.TF_PLAN_PASSPHRASE }}
+        run: |
+          openssl enc -d -aes-256-cbc -pbkdf2 -iter 600000 -pass env:TF_PLAN_PASSPHRASE \
+            -in "${RUNNER_TEMP}/reviewed-plan/${PLAN_FILE}.enc" -out "${RUNNER_TEMP}/reviewed-plan/plan-bundle.tar"
+          tar -C "${TF_ROOT}" -xf "${RUNNER_TEMP}/reviewed-plan/plan-bundle.tar"
+          terraform -chdir="${TF_ROOT}" apply -input=false -no-color -lock-timeout=5m "${PLAN_FILE}"
+
+      - name: Write bootstrap summary
+        if: inputs.terraform_action == 'apply' && inputs.deployment_stage == 'bootstrap'
+        run: |
+          {
+            echo '### Platform bootstrap applied'
+            echo '- VPCs, ECR, S3, RDS, Cognito, runtime secret containers and SigNoz are provisioned.'
+            echo '- Populate the application secret with SECRET_KEY, EXAMPLE_API_KEY and required integration keys.'
+            echo '- Put the Slack incoming-webhook URL in the SigNoz Slack secret (ecs-platform-test/signoz-slack-webhook).'
+            echo '- Next: plan and apply this workflow with deployment_stage=final, then Platform SigNoz provisioning and Platform ECS release.'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Write final summary
+        if: inputs.terraform_action == 'apply' && inputs.deployment_stage == 'final'
+        run: |
+          {
+            echo '### Platform final stage applied'
+            printf -- '- Application: %s\n' "$(terraform -chdir=infra output -raw application_url)"
+            echo '- Services, task-definition templates, ALB, alarms and scaling are in place. No running task was restarted.'
+            echo '- Next: run Platform ECS release to start or update the services; settings changes reach tasks on that release.'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Remove temporary files
+        if: always()
+        run: |
+          rm -f -- infra/final.tfplan infra/bootstrap/bootstrap.tfplan "${RUNNER_TEMP}/plan-artifacts.json" \
+            "${RUNNER_TEMP}/plan-bundle.tar"
+          rm -rf -- "${RUNNER_TEMP}/plan-artifact" "${RUNNER_TEMP}/reviewed-plan" infra/.artifacts

@@ -1,0 +1,69 @@
+{
+  "alert": "Platform - backup model serving over 5% of calls",
+  "alertType": "LOGS_BASED_ALERT",
+  "ruleType": "threshold_rule",
+  "schemaVersion": "v2alpha1",
+  "description": "Share of model calls that switched to the backup model (trying_fallback_model) out of all model calls (llm_token_usage).",
+  "condition": {
+    "compositeQuery": {
+      "queryType": "builder",
+      "panelType": "graph",
+      "unit": "percent",
+      "queries": [
+        {
+          "type": "builder_query",
+          "spec": {
+            "name": "A",
+            "signal": "logs",
+            "stepInterval": 300,
+            "aggregations": [{"expression": "count()"}],
+            "filter": {"expression": "body CONTAINS 'trying_fallback_model'"},
+            "disabled": true
+          }
+        },
+        {
+          "type": "builder_query",
+          "spec": {
+            "name": "B",
+            "signal": "logs",
+            "stepInterval": 300,
+            "aggregations": [{"expression": "count()"}],
+            "filter": {"expression": "body CONTAINS 'llm_token_usage'"},
+            "disabled": true
+          }
+        },
+        {
+          "type": "builder_formula",
+          "spec": {
+            "name": "F1",
+            "expression": "(A / B) * 100"
+          }
+        }
+      ]
+    },
+    "selectedQueryName": "F1",
+    "thresholds": {
+      "kind": "basic",
+      "spec": [
+        {
+          "name": "warning",
+          "op": "above",
+          "matchType": "all_the_times",
+          "target": 5,
+          "channels": []
+        }
+      ]
+    }
+  },
+  "evaluation": {
+    "kind": "rolling",
+    "spec": {"evalWindow": "15m", "frequency": "5m"}
+  },
+  "notificationSettings": {},
+  "labels": {"category": "model-provider"},
+  "annotations": {
+    "summary": "Backup model served more than 5% of model calls for 15 minutes",
+    "description": "In every 5-minute slice of the last 15 minutes, more than 5% of model calls switched to the backup model (trying_fallback_model / llm_token_usage = {{$value}}%). The primary model is failing or slow. Check the LiteLLM logs and the provider status."
+  },
+  "disabled": false
+}

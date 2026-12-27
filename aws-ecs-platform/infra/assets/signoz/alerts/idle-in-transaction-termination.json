@@ -1,0 +1,58 @@
+{
+  "alert": "Platform - idle-in-transaction termination",
+  "alertType": "LOGS_BASED_ALERT",
+  "ruleType": "threshold_rule",
+  "schemaVersion": "v2alpha1",
+  "condition": {
+    "compositeQuery": {
+      "queryType": "builder",
+      "panelType": "graph",
+      "queries": [
+        {
+          "type": "builder_query",
+          "spec": {
+            "name": "A",
+            "signal": "logs",
+            "stepInterval": 60,
+            "aggregations": [
+              {
+                "expression": "count()"
+              }
+            ],
+            "filter": {
+              "expression": "body CONTAINS 'idle-in-transaction timeout' OR body CONTAINS '55P03'"
+            },
+            "disabled": false
+          }
+        }
+      ]
+    },
+    "selectedQueryName": "A",
+    "thresholds": {
+      "kind": "basic",
+      "spec": [
+        {
+          "name": "critical",
+          "op": "above",
+          "matchType": "at_least_once",
+          "target": 0,
+          "channels": []
+        }
+      ]
+    }
+  },
+  "evaluation": {
+    "kind": "rolling",
+    "spec": {
+      "evalWindow": "5m0s",
+      "frequency": "1m0s"
+    }
+  },
+  "notificationSettings": {},
+  "labels": {},
+  "annotations": {
+    "summary": "Postgres killed a connection that sat idle inside an open transaction",
+    "description": "Postgres reported 'terminating connection due to idle-in-transaction timeout' (SQLSTATE 55P03): a DB session held a transaction open longer than idle_in_transaction_session_timeout (backend raises it to 200000 ms) and Postgres terminated the connection. This is the session-leak / open-transaction-across-slow-call symptom, and the request that owned the session is about to fail with a closed-connection error. Open the logs around the termination, take the request id, and find which query kept the transaction open. If this fires together with 'Platform DB pool checkout timeouts', killed connections are shrinking the pool faster than requests give them back."
+  },
+  "disabled": false
+}

@@ -1,0 +1,5 @@
+bucket       = "REPLACE_WITH_STATE_BUCKET"
+key          = "terraform-state/ecs-platform/test/bootstrap.tfstate"
+region       = "eu-west-1"
+encrypt      = true
+use_lockfile = true
