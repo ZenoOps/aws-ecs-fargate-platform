@@ -1,0 +1,58 @@
+{
+  "alert": "Platform - asyncpg closed connection errors",
+  "alertType": "LOGS_BASED_ALERT",
+  "ruleType": "threshold_rule",
+  "schemaVersion": "v2alpha1",
+  "condition": {
+    "compositeQuery": {
+      "queryType": "builder",
+      "panelType": "graph",
+      "queries": [
+        {
+          "type": "builder_query",
+          "spec": {
+            "name": "A",
+            "signal": "logs",
+            "stepInterval": 60,
+            "aggregations": [
+              {
+                "expression": "count()"
+              }
+            ],
+            "filter": {
+              "expression": "body CONTAINS 'the underlying connection is closed' OR body CONTAINS 'InterfaceError'"
+            },
+            "disabled": false
+          }
+        }
+      ]
+    },
+    "selectedQueryName": "A",
+    "thresholds": {
+      "kind": "basic",
+      "spec": [
+        {
+          "name": "critical",
+          "op": "above",
+          "matchType": "at_least_once",
+          "target": 0,
+          "channels": []
+        }
+      ]
+    }
+  },
+  "evaluation": {
+    "kind": "rolling",
+    "spec": {
+      "evalWindow": "5m0s",
+      "frequency": "1m0s"
+    }
+  },
+  "notificationSettings": {},
+  "labels": {},
+  "annotations": {
+    "summary": "A DB call hit a connection that was already closed",
+    "description": "asyncpg/SQLAlchemy raised InterfaceError ('cannot call execute()/fetch(): the underlying connection is closed'): the pooled connection died between checkout and use. Usually the downstream effect of Postgres terminating an idle-in-transaction session (see 'Platform - idle-in-transaction termination'), a network reset, or a pool-recycled connection that was checked out as it died. Check the request at the same timestamp for the 55P03 FATAL; if the idle-in-transaction alert is not firing alongside it, look at network stability between the app and Postgres and verify POOL_PRE_PING/POOL_RECYCLE are still enabled."
+  },
+  "disabled": false
+}

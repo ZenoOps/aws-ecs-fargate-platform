@@ -1,0 +1,58 @@
+{
+  "alert": "Platform DB pool checkout timeouts",
+  "alertType": "LOGS_BASED_ALERT",
+  "ruleType": "threshold_rule",
+  "schemaVersion": "v2alpha1",
+  "condition": {
+    "compositeQuery": {
+      "queryType": "builder",
+      "panelType": "graph",
+      "queries": [
+        {
+          "type": "builder_query",
+          "spec": {
+            "name": "A",
+            "signal": "logs",
+            "stepInterval": 60,
+            "aggregations": [
+              {
+                "expression": "count()"
+              }
+            ],
+            "filter": {
+              "expression": "body CONTAINS 'QueuePool limit' OR body CONTAINS 'connection timed out'"
+            },
+            "disabled": false
+          }
+        }
+      ]
+    },
+    "selectedQueryName": "A",
+    "thresholds": {
+      "kind": "basic",
+      "spec": [
+        {
+          "name": "warning",
+          "op": "above",
+          "matchType": "at_least_once",
+          "target": 0,
+          "channels": []
+        }
+      ]
+    }
+  },
+  "evaluation": {
+    "kind": "rolling",
+    "spec": {
+      "evalWindow": "5m0s",
+      "frequency": "1m0s"
+    }
+  },
+  "notificationSettings": {},
+  "labels": {},
+  "annotations": {
+    "summary": "SQLAlchemy pool exhausted - a request waited for a free connection and timed out",
+    "description": "SQLAlchemy reported 'QueuePool limit of size ... overflow ... reached, connection timed out': no pooled connection was free within DATABASE_POOL_TIMEOUT (30s). The pool is exhausted, typically because connections are held by long-open transactions (see 'Platform - idle-in-transaction termination') or load exceeds POOL_SIZE + POOL_MAX_OVERFLOW. Check how many requests were in flight at that moment before raising POOL_SIZE / POOL_MAX_OVERFLOW in backend settings."
+  },
+  "disabled": false
+}

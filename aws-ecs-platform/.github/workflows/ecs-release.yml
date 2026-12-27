@@ -1,0 +1,389 @@
+name: Platform ECS release
+
+on:
+  workflow_dispatch:
+
+run-name: Platform ECS release from ${{ github.ref_name }}
+
+permissions:
+  contents: read
+  id-token: write
+
+concurrency:
+  group: platform-test-stack
+  cancel-in-progress: false
+
+env:
+  AWS_REGION: eu-west-1
+  AWS_DEFAULT_REGION: eu-west-1
+  TF_IN_AUTOMATION: "true"
+  TF_INPUT: "false"
+  RELEASE_ID: ${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
+  DOCKER_BUILDKIT: "1"
+
+jobs:
+  release:
+    name: Release to ECS
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    environment:
+      name: platform-test
+    defaults:
+      run:
+        shell: bash
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"
+
+      - name: Install dependencies
+        run: python3 -m pip install --disable-pip-version-check boto3==1.40.61 PyYAML==6.0.3 python-hcl2==7.3.1
+
+      - name: Check inputs
+        env:
+          AWS_ACCOUNT_ID: ${{ secrets.AWS_ACCOUNT_ID }}
+          AWS_ROLE_ARN: ${{ secrets.AWS_ROLE_ARN }}
+          TF_STATE_BUCKET: ${{ secrets.TF_STATE_BUCKET }}
+        run: |
+          set -euo pipefail
+          for required_secret in AWS_ACCOUNT_ID AWS_ROLE_ARN TF_STATE_BUCKET; do
+            if [ -z "${!required_secret:-}" ]; then
+              echo "::error::GitHub Environment platform-test requires ${required_secret}."
+              exit 1
+            fi
+          done
+          python3 infra/scripts/check_stack_inputs.py final
+
+      - name: Set up Terraform
+        uses: hashicorp/setup-terraform@v4
+        with:
+          terraform_version: 1.17.2
+          terraform_wrapper: false
+
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v6
+        with:
+          role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
+          role-session-name: platform-ecs-${{ github.run_id }}
+          role-duration-seconds: 7200
+          audience: sts.amazonaws.com
+          aws-region: ${{ env.AWS_REGION }}
+          allowed-account-ids: ${{ secrets.AWS_ACCOUNT_ID }}
+          mask-aws-account-id: true
+
+      - name: Initialize final state (read only)
+        env:
+          TF_STATE_BUCKET: ${{ secrets.TF_STATE_BUCKET }}
+        run: |
+          terraform -chdir=infra init -input=false -reconfigure -lockfile=readonly \
+            -backend-config="bucket=${TF_STATE_BUCKET}" \
+            -backend-config="key=terraform-state/ecs-platform/test/final.tfstate" \
+            -backend-config="region=${AWS_REGION}" \
+            -backend-config="encrypt=true" \
+            -backend-config="use_lockfile=true"
+
+      - name: Initialize bootstrap state (read only)
+        env:
+          TF_STATE_BUCKET: ${{ secrets.TF_STATE_BUCKET }}
+        run: |
+          terraform -chdir=infra/bootstrap init -input=false -reconfigure -lockfile=readonly \
+            -backend-config="bucket=${TF_STATE_BUCKET}" \
+            -backend-config="key=terraform-state/ecs-platform/test/bootstrap.tfstate" \
+            -backend-config="region=${AWS_REGION}" \
+            -backend-config="encrypt=true" \
+            -backend-config="use_lockfile=true"
+
+      - name: Check foundation and application configuration
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          from pathlib import Path
+          import subprocess
+
+          import boto3
+          import hcl2
+
+          def output(name):
+              result = subprocess.run(
+                  ["terraform", "-chdir=infra/bootstrap", "output", "-json", name],
+                  text=True, capture_output=True,
+              )
+              if result.returncode:
+                  raise SystemExit("Run the Platform bootstrap stage first; see infra/README.md.")
+              return json.loads(result.stdout)
+
+          repositories = output("ecr_repositories")
+          if set(repositories) != {"backend", "litellm", "collabora", "valkey", "fluentbit", "frontend"}:
+              raise SystemExit("The foundation must contain all six ECR repositories.")
+          foundation = output("foundation")
+          with Path("infra/terraform.tfvars").open() as source:
+              settings = hcl2.load(source)
+          if foundation["stack"] != settings["project"] + "-test" or foundation["region"] != "eu-west-1":
+              raise SystemExit("Final terraform.tfvars does not match the bootstrap project/environment/region.")
+          secret = boto3.client("secretsmanager").get_secret_value(SecretId=foundation["runtime_secrets"]["application"]["arn"])
+          values = json.loads(secret["SecretString"])
+          required = set(settings.get("application_secret_keys", ["SECRET_KEY", "EXAMPLE_API_KEY"]))
+          missing = sorted(key for key in required if key not in values)
+          if missing:
+              raise SystemExit("Add these keys to the application secret before building/deploying: " + ", ".join(missing))
+          PY
+
+      - name: Build and push images
+        run: |
+          set -euo pipefail
+          repositories=$(terraform -chdir=infra/bootstrap output -json ecr_repositories)
+          export DOCKER_CONFIG="${RUNNER_TEMP}/docker-config"
+          registry=$(jq -er '.backend | split("/")[0]' <<< "$repositories")
+          aws ecr get-login-password | docker login --username AWS --password-stdin "$registry"
+
+          digest_of() {
+            local out
+            if out=$(aws ecr describe-images --repository-name "$1" --image-ids imageTag="$2" \
+                --query 'imageDetails[0].imageDigest' --output text 2>&1); then
+              echo "$out"
+            elif ! grep -q ImageNotFoundException <<< "$out"; then
+              echo "$out" >&2
+              return 1
+            fi
+          }
+
+          images='{}'
+          for name in backend frontend litellm collabora valkey fluentbit; do
+            url=$(jq -er --arg n "$name" '.[$n]' <<< "$repositories")
+            repository=${url#*/}
+            folder="infra/docker/${name}"
+            case "$name" in
+              backend|frontend) tag="$GITHUB_SHA" ;;
+              *)
+                source=$(awk '$1 == "FROM" { print $2; exit }' "${folder}/Dockerfile")
+                if ! [[ "$source" =~ ^[^@]+:[A-Za-z0-9_][A-Za-z0-9_.-]*@sha256:[0-9a-f]{64}$ ]]; then
+                  echo "::error::${folder}/Dockerfile must pin FROM as <image>:<version>@sha256:<digest>."
+                  exit 1
+                fi
+                version=${source%@*}
+                version=${version##*:}
+                inputs=("HEAD:${folder}")
+                if [ "$name" = litellm ]; then
+                  inputs+=("HEAD:backend/deploy/litellm/config.yaml")
+                fi
+                tag="${version}-$(git rev-parse "${inputs[@]}" | sha256sum | cut -c1-12)"
+                ;;
+            esac
+
+            digest=$(digest_of "$repository" "$tag")
+            if [ -n "$digest" ]; then
+              echo "${name}: ${tag} is already in ECR; reusing it"
+            else
+              echo "${name}: building ${tag}"
+              case "$name" in
+                backend)
+                  docker build --platform linux/amd64 \
+                    --build-context document-converter=./backend/document-converter \
+                    -f backend/deploy/docker/dev/Dockerfile -t app-backend-base backend
+                  docker build --platform linux/amd64 --build-arg BACKEND_BASE_IMAGE=app-backend-base \
+                    -t "${url}:${tag}" "$folder"
+                  ;;
+                frontend) docker build --platform linux/amd64 -t "${url}:${tag}" frontend ;;
+                litellm)
+                  docker build --platform linux/amd64 --build-context litellm-config=backend/deploy/litellm \
+                    -t "${url}:${tag}" "$folder"
+                  ;;
+                *) docker build --platform linux/amd64 -t "${url}:${tag}" "$folder" ;;
+              esac
+              docker push "${url}:${tag}"
+              digest=$(digest_of "$repository" "$tag")
+            fi
+
+            latest=$(digest_of "$repository" latest)
+            if [ "$latest" != "$digest" ]; then
+              manifest=$(aws ecr batch-get-image --repository-name "$repository" --image-ids imageDigest="$digest" \
+                --query 'images[0].[imageManifestMediaType,imageManifest]' --output json)
+              aws ecr put-image --repository-name "$repository" --image-tag latest \
+                --image-manifest-media-type "$(jq -r '.[0]' <<< "$manifest")" \
+                --image-manifest "$(jq -r '.[1]' <<< "$manifest")" > /dev/null
+            fi
+            images=$(jq --arg n "$name" --arg uri "${url}@${digest}" '.[$n] = $uri' <<< "$images")
+          done
+          jq -n --argjson images "$images" '{image_uris: $images}' > "${RUNNER_TEMP}/images.json"
+
+      - name: Register task definitions
+        run: |
+          terraform -chdir=infra output -json deployment > "${RUNNER_TEMP}/templates.json"
+          python3 infra/scripts/register_task_definitions.py \
+            --manifest "${RUNNER_TEMP}/templates.json" \
+            --images "${RUNNER_TEMP}/images.json" \
+            --output "${RUNNER_TEMP}/deployment.json"
+          printf 'DEPLOYMENT_MANIFEST=%s\n' "${RUNNER_TEMP}/deployment.json" >> "$GITHUB_ENV"
+
+      - name: Prepare databases
+        run: bash infra/scripts/run_task.sh bootstrap
+
+      - name: Start or replace Valkey
+        run: |
+          m="$DEPLOYMENT_MANIFEST"
+          cluster=$(jq -er .cluster "$m")
+          service=$(jq -er .services.valkey.arn "$m")
+          name=$(jq -er .services.valkey.name "$m")
+          definition=$(jq -er .services.valkey.task_definition "$m")
+          state=$(aws ecs describe-services --cluster "$cluster" --services "$service" \
+            --query 'services[0].[taskDefinition,desiredCount]' --output text)
+          read -r current desired <<< "$state"
+          if [ "$current" = "$definition" ] && [ "$desired" -ge 1 ]; then
+            echo "Valkey is unchanged and keeps running."
+            exit 0
+          fi
+          if [ "$desired" -ge 1 ]; then
+            old=$(aws ecs list-tasks --cluster "$cluster" --service-name "$name" --query 'taskArns' --output text)
+            aws ecs update-service --cluster "$cluster" --service "$service" --desired-count 0 > /dev/null
+            if [ -n "$old" ] && [ "$old" != "None" ]; then
+              # shellcheck disable=SC2086
+              aws ecs wait tasks-stopped --cluster "$cluster" --tasks $old
+            fi
+          fi
+          aws ecs update-service --cluster "$cluster" --service "$service" \
+            --task-definition "$definition" --desired-count 1 > /dev/null
+          aws ecs wait services-stable --cluster "$cluster" --services "$service"
+          echo "Valkey is running ${definition##*/}."
+
+      - name: Run database migrations
+        run: bash infra/scripts/run_task.sh migrator
+
+      - name: Run LiteLLM migrations
+        run: bash infra/scripts/run_task.sh litellm-migrator
+
+      - name: Roll out services
+        run: |
+          m="$DEPLOYMENT_MANIFEST"
+          cluster=$(jq -er .cluster "$m")
+          for key in backend worker litellm collabora frontend; do
+            service=$(jq -er --arg k "$key" '.services[$k].arn' "$m")
+            definition=$(jq -er --arg k "$key" '.services[$k].task_definition' "$m")
+            minimum=$(jq -er --arg k "$key" '.services[$k].minimum' "$m")
+            desired=$(aws ecs describe-services --cluster "$cluster" --services "$service" \
+              --query 'services[0].desiredCount' --output text)
+            count=$(( desired > minimum ? desired : minimum ))
+            aws ecs update-service --cluster "$cluster" --service "$service" \
+              --task-definition "$definition" --desired-count "$count" > /dev/null
+            echo "${key}: rolling out ${definition##*/} with ${count} tasks"
+          done
+
+      - name: Wait for every service
+        run: |
+          m="$DEPLOYMENT_MANIFEST"
+          cluster=$(jq -er .cluster "$m")
+          bake=$(jq -er .bake_minutes "$m")
+          deadline=$(( $(date +%s) + (30 + bake) * 60 ))
+          pending=(backend worker litellm collabora frontend)
+          failed=()
+          while [ "${#pending[@]}" -gt 0 ]; do
+            waiting=()
+            for key in "${pending[@]}"; do
+              service=$(jq -er --arg k "$key" '.services[$k].arn' "$m")
+              definition=$(jq -er --arg k "$key" '.services[$k].task_definition' "$m")
+              state=$(aws ecs describe-services --cluster "$cluster" --services "$service" \
+                --query 'services[0]' --output json | jq -r --arg d "$definition" '
+                  if any(.deployments[]; .taskDefinition == $d and .rolloutState == "FAILED") then "failed"
+                  elif .taskDefinition != $d then "rolled back"
+                  elif any(.deployments[]; .taskDefinition == $d and .status == "PRIMARY" and .rolloutState == "COMPLETED") then "done"
+                  else "waiting" end')
+              case "$state" in
+                done) echo "${key}: ${definition##*/} is live" ;;
+                waiting) waiting+=("$key") ;;
+                *)
+                  echo "::error::${key}: the release ${state}; ECS keeps or restores the previous release where one exists."
+                  failed+=("$key")
+                  ;;
+              esac
+            done
+            pending=(${waiting[@]+"${waiting[@]}"})
+            if [ "${#pending[@]}" -gt 0 ]; then
+              if [ "$(date +%s)" -ge "$deadline" ]; then
+                echo "::error::Still rolling out after the time limit: ${pending[*]}"
+                failed+=("${pending[@]}")
+                break
+              fi
+              sleep "${RELEASE_POLL_SECONDS:-20}"
+            fi
+          done
+          if [ "${#failed[@]}" -gt 0 ]; then
+            exit 1
+          fi
+
+      - name: Turn on scaling
+        run: |
+          m="$DEPLOYMENT_MANIFEST"
+          cluster_name=$(jq -er '.cluster | split("/") | last' "$m")
+          for key in backend worker litellm collabora frontend; do
+            name=$(jq -er --arg k "$key" '.services[$k].name' "$m")
+            minimum=$(jq -er --arg k "$key" '.services[$k].minimum' "$m")
+            maximum=$(jq -er --arg k "$key" '.services[$k].maximum' "$m")
+            aws application-autoscaling register-scalable-target --service-namespace ecs \
+              --scalable-dimension ecs:service:DesiredCount --resource-id "service/${cluster_name}/${name}" \
+              --min-capacity "$minimum" --max-capacity "$maximum" \
+              --suspended-state DynamicScalingInSuspended=false,DynamicScalingOutSuspended=false,ScheduledScalingSuspended=false > /dev/null
+            echo "${key}: scaling ${minimum}-${maximum} tasks"
+          done
+
+      - name: Check the live release
+        run: |
+          m="$DEPLOYMENT_MANIFEST"
+          cluster=$(jq -er .cluster "$m")
+          targets='{"http":{},"workers":[]}'
+          for key in litellm collabora worker; do
+            name=$(jq -er --arg k "$key" '.services[$k].name' "$m")
+            definition=$(jq -er --arg k "$key" '.services[$k].task_definition' "$m")
+            arns=$(aws ecs list-tasks --cluster "$cluster" --service-name "$name" \
+              --desired-status RUNNING --query 'taskArns' --output text)
+            # shellcheck disable=SC2086
+            tasks=$(aws ecs describe-tasks --cluster "$cluster" --tasks $arns --query 'tasks' --output json)
+            if [ "$key" = worker ]; then
+              targets=$(jq -c --argjson t "$tasks" --arg d "$definition" \
+                '.workers = [$t[] | select(.taskDefinitionArn == $d) | .taskArn]' <<< "$targets")
+            else
+              targets=$(jq -c --argjson t "$tasks" --arg d "$definition" --arg k "$key" \
+                '.http[$k] = [$t[] | select(.taskDefinitionArn == $d) | .attachments[]
+                  | select(.type == "ElasticNetworkInterface") | .details[]
+                  | select(.name == "privateIPv4Address") | .value]' <<< "$targets")
+            fi
+          done
+          bash infra/scripts/run_task.sh smoke "PLATFORM_PROBE_TARGETS=${targets}"
+
+      - name: Write release summary
+        run: |
+          {
+            echo '### Platform ECS release verified'
+            echo
+            printf -- '- Source commit: `%s`\n' "$GITHUB_SHA"
+            echo '- Backend and frontend tagged with the commit SHA; Valkey, LiteLLM, Collabora and Fluent Bit with version-fingerprint, rebuilt only when their files change. Task definitions pin digests.'
+            printf -- '- Application: %s\n' "$(terraform -chdir=infra output -raw application_url)"
+            echo '- Database and LiteLLM migrations ran; services whose image digest and settings did not change kept running.'
+            echo '- Backend and frontend (blue-green), workers, LiteLLM and Collabora rolled out together and are live.'
+            echo '- Functional probes passed; scaling is on.'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Email operations about a failed release
+        if: failure()
+        env:
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          topic=$(terraform -chdir=infra output -raw operations_topic_arn 2> /dev/null || true)
+          if [ -z "$topic" ]; then
+            echo "::warning::The operations topic does not exist yet; no email sent."
+            exit 0
+          fi
+          aws sns publish --topic-arn "$topic" --subject "Platform release failed" \
+            --message "Release ${RELEASE_ID} (commit ${GITHUB_SHA}) failed. Open the run to see the failed step: ${RUN_URL}" > /dev/null
+
+      - name: Remove temporary files
+        if: always()
+        run: |
+          rm -f -- "${RUNNER_TEMP}/images.json" "${RUNNER_TEMP}/templates.json" "${RUNNER_TEMP}/deployment.json"
+          rm -rf -- "${RUNNER_TEMP}/docker-config"

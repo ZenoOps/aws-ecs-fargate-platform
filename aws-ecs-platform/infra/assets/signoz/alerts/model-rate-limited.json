@@ -1,0 +1,58 @@
+{
+  "alert": "Platform - model rate limited",
+  "alertType": "LOGS_BASED_ALERT",
+  "ruleType": "threshold_rule",
+  "schemaVersion": "v2alpha1",
+  "condition": {
+    "compositeQuery": {
+      "queryType": "builder",
+      "panelType": "graph",
+      "queries": [
+        {
+          "type": "builder_query",
+          "spec": {
+            "name": "A",
+            "signal": "logs",
+            "stepInterval": 60,
+            "aggregations": [
+              {
+                "expression": "count()"
+              }
+            ],
+            "filter": {
+              "expression": "body CONTAINS 'trying_fallback_model' AND body CONTAINS 'RateLimitError'"
+            },
+            "disabled": false
+          }
+        }
+      ]
+    },
+    "selectedQueryName": "A",
+    "thresholds": {
+      "kind": "basic",
+      "spec": [
+        {
+          "name": "warning",
+          "op": "above",
+          "matchType": "at_least_once",
+          "target": 0,
+          "channels": []
+        }
+      ]
+    }
+  },
+  "evaluation": {
+    "kind": "rolling",
+    "spec": {
+      "evalWindow": "5m0s",
+      "frequency": "1m0s"
+    }
+  },
+  "notificationSettings": {},
+  "labels": {},
+  "annotations": {
+    "summary": "The provider is rate limiting the primary model",
+    "description": "A model call was rate limited (429) and had to switch to the fallback model (trying_fallback_model reason=RateLimitError). If this repeats, the shared provider key is over its quota."
+  },
+  "disabled": false
+}

@@ -1,0 +1,14 @@
+.terraform/
+*.tfstate
+*.tfstate.*
+*.tfplan
+*.tfvars
+*.tfvars.json
+!*.tfvars.example
+!/terraform.tfvars
+!/bootstrap/terraform.tfvars
+backend.hcl
+.artifacts/
+__pycache__/
+*.pyc
+crash.log

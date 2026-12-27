@@ -1,0 +1,101 @@
+Content-Type: multipart/mixed; boundary="//"
+MIME-Version: 1.0
+
+--//
+Content-Type: text/cloud-config; charset="us-ascii"
+MIME-Version: 1.0
+Content-Transfer-Encoding: 7bit
+Content-Disposition: attachment; filename="cloud-config.txt"
+
+#cloud-config
+cloud_final_modules:
+- [scripts-user, always]
+bootcmd:
+- [sh, -c, 'if [ -d /var/lib/cloud/instance/scripts ]; then find /var/lib/cloud/instance/scripts -mindepth 1 -maxdepth 1 ! -name signoz-bootstrap.sh -exec rm -rf -- {} +; fi']
+
+--//
+Content-Type: text/x-shellscript; charset="us-ascii"
+MIME-Version: 1.0
+Content-Transfer-Encoding: 7bit
+Content-Disposition: attachment; filename="signoz-bootstrap.sh"
+
+#!/bin/bash
+set -euo pipefail
+export DEBIAN_FRONTEND=noninteractive
+if ! command -v docker > /dev/null; then
+  apt-get -o Acquire::Retries=5 update
+  apt-get -o Acquire::Retries=5 install -y ca-certificates curl openssl
+  install -m 0755 -d /etc/apt/keyrings
+  curl -fsSL --retry 5 https://download.docker.com/linux/ubuntu/gpg -o /etc/apt/keyrings/docker.asc
+  chmod a+r /etc/apt/keyrings/docker.asc
+  . /etc/os-release
+  printf 'deb [arch=%s signed-by=/etc/apt/keyrings/docker.asc] https://download.docker.com/linux/ubuntu %s stable\n' "$(dpkg --print-architecture)" "$VERSION_CODENAME" > /etc/apt/sources.list.d/docker.list
+  apt-get -o Acquire::Retries=5 update
+  apt-get -o Acquire::Retries=5 install -y docker-ce docker-ce-cli containerd.io docker-compose-plugin
+  printf '%s\n' '{"log-driver":"json-file","log-opts":{"max-size":"10m","max-file":"3"}}' > /etc/docker/daemon.json
+  systemctl enable docker
+  systemctl restart docker
+fi
+if ! systemctl enable --now snap.amazon-ssm-agent.amazon-ssm-agent.service; then
+  snap install amazon-ssm-agent --classic
+  systemctl enable --now snap.amazon-ssm-agent.amazon-ssm-agent.service
+fi
+install -d -m 0700 /opt/platform-signoz
+%{ for path, body in assets ~}
+if [ ! -e '/opt/platform-signoz/${path}' ]; then
+  install -D -m 0644 /dev/null '/opt/platform-signoz/${path}'
+  printf '%s' '${base64encode(body)}' | base64 -d > '/opt/platform-signoz/${path}'
+fi
+chmod 0644 '/opt/platform-signoz/${path}'
+%{ endfor ~}
+cd /opt/platform-signoz
+umask 077
+if [ ! -s .env ]; then
+  printf 'SIGNOZ_POSTGRES_PASSWORD=%s\n' "$(openssl rand -hex 32)" > .env
+fi
+docker compose --project-name platform-signoz config --quiet
+password="$(sed -n 's/^SIGNOZ_POSTGRES_PASSWORD=//p' .env)"
+case "$password" in
+  '' | *[!A-Za-z0-9]*)
+    echo "/opt/platform-signoz/.env must hold one SIGNOZ_POSTGRES_PASSWORD of letters and digits." >&2
+    exit 1
+    ;;
+esac
+docker compose --project-name platform-signoz up -d --wait --wait-timeout 300 signoz-metastore-postgres-0
+printf "SET log_min_error_statement = panic;\nALTER ROLE signoz WITH PASSWORD '%s';\n" "$password" |
+  docker exec -i signoz-metastore-postgres-0 psql -q -v ON_ERROR_STOP=1 -U signoz -d signoz > /dev/null
+unset password
+for attempt in 1 2 3 4 5; do
+  if docker compose --project-name platform-signoz up -d --wait --wait-timeout 900; then
+    break
+  fi
+  if [ "$attempt" -eq 5 ]; then
+    echo "SigNoz did not become healthy after 5 attempts." >&2
+    exit 1
+  fi
+  echo "SigNoz is not healthy yet (attempt $attempt of 5); trying again in 60 seconds." >&2
+  sleep 60
+done
+curl -fsS --max-time 10 http://127.0.0.1:8080/api/v1/health > /dev/null
+if [ ! -x /opt/aws/amazon-cloudwatch-agent/bin/amazon-cloudwatch-agent-ctl ]; then
+  curl -fsSL --retry 5 -o /tmp/amazon-cloudwatch-agent.deb https://amazoncloudwatch-agent.s3.amazonaws.com/ubuntu/arm64/latest/amazon-cloudwatch-agent.deb
+  dpkg -i /tmp/amazon-cloudwatch-agent.deb
+fi
+agent_config=/opt/aws/amazon-cloudwatch-agent/etc/platform-metrics.json
+cat > "$agent_config.new" <<'JSON'
+{"agent":{"metrics_collection_interval":60,"omit_hostname":true},
+ "metrics":{"append_dimensions":{"InstanceId":"$${aws:InstanceId}"},
+  "aggregation_dimensions":[["InstanceId","path"]],
+  "metrics_collected":{
+   "disk":{"resources":["/"],"measurement":["used_percent"],"drop_device":true},
+   "mem":{"measurement":["used_percent"]},
+   "cpu":{"measurement":["usage_active"],"totalcpu":true}}}}
+JSON
+if cmp -s "$agent_config.new" "$agent_config"; then
+  rm -f "$agent_config.new"
+else
+  mv "$agent_config.new" "$agent_config"
+  /opt/aws/amazon-cloudwatch-agent/bin/amazon-cloudwatch-agent-ctl -a fetch-config -m ec2 -s -c "file:$agent_config"
+fi
+rm -f /opt/aws/amazon-cloudwatch-agent/etc/platform-disk.json
+--//--

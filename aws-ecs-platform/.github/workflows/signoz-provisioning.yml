@@ -1,0 +1,115 @@
+name: Platform SigNoz provisioning
+
+on:
+  workflow_dispatch:
+
+run-name: Platform SigNoz provisioning from ${{ github.ref_name }}
+
+permissions:
+  contents: read
+  id-token: write
+
+concurrency:
+  group: platform-test-stack
+  cancel-in-progress: false
+
+env:
+  AWS_REGION: eu-west-1
+  AWS_DEFAULT_REGION: eu-west-1
+  TF_IN_AUTOMATION: "true"
+  TF_INPUT: "false"
+
+jobs:
+  provision:
+    name: Provision SigNoz
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    environment:
+      name: platform-test
+    defaults:
+      run:
+        shell: bash
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"
+
+      - name: Install dependencies
+        run: python3 -m pip install --disable-pip-version-check boto3==1.40.61 PyYAML==6.0.3 python-hcl2==7.3.1
+
+      - name: Check inputs
+        env:
+          AWS_ACCOUNT_ID: ${{ secrets.AWS_ACCOUNT_ID }}
+          AWS_ROLE_ARN: ${{ secrets.AWS_ROLE_ARN }}
+          TF_STATE_BUCKET: ${{ secrets.TF_STATE_BUCKET }}
+        run: |
+          set -euo pipefail
+          for required_secret in AWS_ACCOUNT_ID AWS_ROLE_ARN TF_STATE_BUCKET; do
+            if [ -z "${!required_secret:-}" ]; then
+              echo "::error::GitHub Environment platform-test requires ${required_secret}."
+              exit 1
+            fi
+          done
+          python3 infra/scripts/check_stack_inputs.py bootstrap
+
+      - name: Set up Terraform
+        uses: hashicorp/setup-terraform@v4
+        with:
+          terraform_version: 1.17.2
+          terraform_wrapper: false
+
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v6
+        with:
+          role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
+          role-session-name: platform-ecs-${{ github.run_id }}
+          role-duration-seconds: 7200
+          audience: sts.amazonaws.com
+          aws-region: ${{ env.AWS_REGION }}
+          allowed-account-ids: ${{ secrets.AWS_ACCOUNT_ID }}
+          mask-aws-account-id: true
+
+      - name: Initialize bootstrap state
+        env:
+          TF_STATE_BUCKET: ${{ secrets.TF_STATE_BUCKET }}
+        run: |
+          terraform -chdir=infra/bootstrap init -input=false -reconfigure -lockfile=readonly \
+            -backend-config="bucket=${TF_STATE_BUCKET}" \
+            -backend-config="key=terraform-state/ecs-platform/test/bootstrap.tfstate" \
+            -backend-config="region=${AWS_REGION}" \
+            -backend-config="encrypt=true" \
+            -backend-config="use_lockfile=true"
+
+      - name: Validate alert rules and dashboards
+        run: |
+          python3 -B infra/scripts/provision_signoz.py --check
+
+      - name: Install Session Manager plugin
+        env:
+          SESSION_MANAGER_PLUGIN_VERSION: 1.2.896.0
+          SESSION_MANAGER_PLUGIN_SHA256: 53f51fcc67314a4bf85888a38a3967cd41f8d0f28a60a9469a63acf935ba713e
+        run: |
+          package="${RUNNER_TEMP}/session-manager-plugin.deb"
+          curl -fsSL --retry 5 -o "$package" \
+            "https://s3.amazonaws.com/session-manager-downloads/plugin/${SESSION_MANAGER_PLUGIN_VERSION}/ubuntu_64bit/session-manager-plugin.deb"
+          echo "${SESSION_MANAGER_PLUGIN_SHA256}  ${package}" | sha256sum --check --strict
+          sudo dpkg -i "$package"
+          session-manager-plugin --version
+
+      - name: Provision SigNoz alerts and dashboards
+        run: python3 infra/scripts/provision_signoz.py
+
+      - name: Write summary
+        run: |
+          {
+            echo '### Platform SigNoz provisioned'
+            echo '- Admin login, Slack channel, alert rules and dashboards match infra/assets/signoz/.'
+            echo '- Alerts notify the Platform operations Slack channel.'
+          } >> "$GITHUB_STEP_SUMMARY"
